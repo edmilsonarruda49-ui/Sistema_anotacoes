@@ -1,127 +1,98 @@
-from flask import Flask, render_template, request, redirect, url_for, send_file
-from models.db_models import db, Categoria, Subcategoria, Nota
-import json
-from fpdf import FPDF
-import io
+from flask import Flask, render_template, redirect, url_for, request, flash
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import LoginManager, login_user, login_required, logout_user, current_user, UserMixin
+from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
+app.config['SECRET_KEY'] = 'segredo-super-seguro'
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///anotacoes.db'
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-db.init_app(app)
+db = SQLAlchemy(app)
+login_manager = LoginManager(app)
+login_manager.login_view = 'login'
 
-def carregar_anotacoes():
-    try:
-        with open("anotacoes.json", "r") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {}
+# MODELOS
+class Usuario(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    nome = db.Column(db.String(150), nullable=False)
+    email = db.Column(db.String(150), unique=True, nullable=False)
+    senha = db.Column(db.String(150), nullable=False)
+    notas = db.relationship('Nota', backref='autor', lazy=True)
 
-def salvar_anotacoes(anotacoes):
-    with open("anotacoes.json", "w") as f:
-        json.dump(anotacoes, f, indent=4)
+class Nota(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    titulo = db.Column(db.String(100), nullable=False)
+    conteudo = db.Column(db.Text, nullable=False)
+    usuario_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False)
 
-@app.route("/")
+@login_manager.user_loader
+def load_user(user_id):
+    return Usuario.query.get(int(user_id))
+
+# ROTAS
+@app.route('/')
+@login_required
 def index():
-    categorias = Categoria.query.all()
-    anotacoes = {}
+    notas = Nota.query.filter_by(usuario_id=current_user.id).all()
+    return render_template('index.html', notas=notas)
 
-    for categoria in categorias:
-        subcats = {}
-        for sub in categoria.subcategorias:
-            notas = [nota.conteudo for nota in sub.notas]
-            subcats[sub.nome] = notas
-        anotacoes[categoria.nome] = subcats
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        usuario = Usuario.query.filter_by(email=request.form['email']).first()
+        if usuario and check_password_hash(usuario.senha, request.form['senha']):
+            login_user(usuario)
+            return redirect(url_for('index'))
+        flash('Login inválido')
+    return render_template('login.html')
 
-    return render_template("index.html", anotacoes=anotacoes)
+@app.route('/registro', methods=['GET', 'POST'])
+def registro():
+    if request.method == 'POST':
+        senha_hash = generate_password_hash(request.form['senha'], method='sha256')
+        novo_usuario = Usuario(nome=request.form['nome'], email=request.form['email'], senha=senha_hash)
+        db.session.add(novo_usuario)
+        db.session.commit()
+        flash('Registro realizado com sucesso!')
+        return redirect(url_for('login'))
+    return render_template('registro.html')
 
-@app.route("/adicionar", methods=["POST"])
-def adicionar():
-    categoria_nome = request.form["categoria"]
-    subcategoria_nome = request.form["subcategoria"]
-    nota_conteudo = request.form["nota"]
+@app.route('/logout')
+@login_required
+def logout():
+    logout_user()
+    return redirect(url_for('login'))
 
-    # Verifica se a categoria já existe
-    categoria = Categoria.query.filter_by(nome=categoria_nome).first()
-    if not categoria:
-        categoria = Categoria(nome=categoria_nome)
-        db.session.add(categoria)
-
-    # Verifica se a subcategoria já existe
-    subcategoria = Subcategoria.query.filter_by(nome=subcategoria_nome, categoria=categoria).first()
-    if not subcategoria:
-        subcategoria = Subcategoria(nome=subcategoria_nome, categoria=categoria)
-        db.session.add(subcategoria)
-
-    # Cria a nota
-    nota = Nota(conteudo=nota_conteudo, subcategoria=subcategoria)
+@app.route('/nova', methods=['POST'])
+@login_required
+def nova():
+    nota = Nota(titulo=request.form['titulo'], conteudo=request.form['conteudo'], autor=current_user)
     db.session.add(nota)
     db.session.commit()
+    return redirect(url_for('index'))
 
-    return redirect(url_for("index"))
+@app.route('/editar/<int:id>', methods=['GET', 'POST'])
+@login_required
+def editar(id):
+    nota = Nota.query.get_or_404(id)
+    if nota.autor != current_user:
+        return redirect(url_for('index'))
+    if request.method == 'POST':
+        nota.titulo = request.form['titulo']
+        nota.conteudo = request.form['conteudo']
+        db.session.commit()
+        return redirect(url_for('index'))
+    return render_template('editar.html', nota=nota)
 
-@app.route("/editar/<categoria>/<subcategoria>/<int:index>", methods=["GET", "POST"])
-def editar(categoria, subcategoria, index):
-    anotacoes = carregar_anotacoes()
-    nota_atual = anotacoes[categoria][subcategoria][index]
+@app.route('/excluir/<int:id>')
+@login_required
+def excluir(id):
+    nota = Nota.query.get_or_404(id)
+    if nota.autor == current_user:
+        db.session.delete(nota)
+        db.session.commit()
+    return redirect(url_for('index'))
 
-    if request.method == "POST":
-        nova_nota = request.form["nova_nota"]
-        anotacoes[categoria][subcategoria][index] = nova_nota
-        salvar_anotacoes(anotacoes)
-        return redirect(url_for("index"))
-
-    return render_template("editar.html", categoria=categoria, subcategoria=subcategoria, index=index, nota=nota_atual)
-
-@app.route("/excluir/<categoria>/<subcategoria>/<int:index>")
-def excluir(categoria, subcategoria, index):
-    anotacoes = carregar_anotacoes()
-    del anotacoes[categoria][subcategoria][index]
-    if not anotacoes[categoria][subcategoria]:
-        del anotacoes[categoria][subcategoria]
-    if not anotacoes[categoria]:
-        del anotacoes[categoria]
-    salvar_anotacoes(anotacoes)
-    return redirect(url_for("index"))
-
-@app.route("/buscar")
-def buscar():
-    termo = request.args.get("q", "").lower()
-    resultados = {}
-    anotacoes = carregar_anotacoes()
-
-    for cat, subs in anotacoes.items():
-        for sub, notas in subs.items():
-            filtradas = [n for n in notas if termo in n.lower()]
-            if filtradas:
-                resultados.setdefault(cat, {})[sub] = filtradas
-
-    return render_template("index.html", anotacoes=resultados, busca=True, termo=termo)
-
-@app.route("/exportar")
-def exportar():
-    anotacoes = carregar_anotacoes()
-    pdf = FPDF()
-    pdf.add_page()
-    pdf.set_font("Arial", size=12)
-
-    for cat, subs in anotacoes.items():
-        pdf.set_font("Arial", 'B', 14)
-        pdf.cell(200, 10, txt=f"Categoria: {cat}", ln=True)
-        for sub, notas in subs.items():
-            pdf.set_font("Arial", 'B', 12)
-            pdf.cell(200, 10, txt=f"  Subcategoria: {sub}", ln=True)
-            pdf.set_font("Arial", size=11)
-            for nota in notas:
-                pdf.multi_cell(0, 10, txt=f"    - {nota}")
-
-    buffer = io.BytesIO()
-    pdf.output(buffer)
-    buffer.seek(0)
-    return send_file(buffer, as_attachment=True, download_name="anotacoes.pdf", mimetype="application/pdf")
-
-with app.app_context():
-    db.create_all()
-
-if __name__ == "__main__":
-    print("Servidor iniciado em http://127.0.0.1:5000")
+if __name__ == '__main__':
+    with app.app_context():
+        db.create_all()
     app.run(debug=True)
